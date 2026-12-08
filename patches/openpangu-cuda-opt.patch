@@ -1,0 +1,238 @@
+diff --git a/common/chat.cpp b/common/chat.cpp
+index b4d9c82..d748203 100644
+--- a/common/chat.cpp
++++ b/common/chat.cpp
+@@ -1810,7 +1810,7 @@ static common_chat_params common_chat_params_init_openpangu(const common_chat_te
+     auto has_response_format = !inputs.json_schema.is_null() && inputs.json_schema.is_object();
+     auto extract_reasoning   = inputs.reasoning_format != COMMON_REASONING_FORMAT_NONE &&
+                                tmpl.source().find(THINK_START) != std::string::npos;
+-    auto include_grammar     = has_response_format || (has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE);
++    auto include_grammar     = has_response_format;
+ 
+     if (inputs.has_continuation()) {
+         const auto & msg = inputs.continue_msg;
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index 0af585c..40da5ab 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -3322,7 +3322,26 @@ static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph) {
+ }
+ 
+ static const void * ggml_cuda_graph_get_key(ggml_cgraph * cgraph) {
+-    return cgraph->nodes[0];
++    // Key by (first_node_ptr, n_nodes, first/last node shapes) so MTP batch sizes
++    // (bs=1,2,3,4) keep separate warm CUDA graphs instead of thrashing each other!
++    uint64_t h = 14695981039346656037ULL;
++    auto mix = [&](uint64_t v) { h ^= v; h *= 1099511628211ULL; };
++    mix((uint64_t) cgraph->n_nodes);
++    if (cgraph->n_nodes > 0) {
++        mix((uintptr_t) cgraph->nodes[0]);
++        const int n = cgraph->n_nodes;
++        for (int i = 0; i < n && i < 8; ++i) {
++            const ggml_tensor * t = cgraph->nodes[i];
++            mix((uint64_t) t->op);
++            mix((uint64_t) t->ne[0]); mix((uint64_t) t->ne[1]); mix((uint64_t) t->ne[2]); mix((uint64_t) t->ne[3]);
++        }
++        for (int i = std::max(8, n - 8); i < n; ++i) {
++            const ggml_tensor * t = cgraph->nodes[i];
++            mix((uint64_t) t->op);
++            mix((uint64_t) t->ne[0]); mix((uint64_t) t->ne[1]); mix((uint64_t) t->ne[2]); mix((uint64_t) t->ne[3]);
++        }
++    }
++    return reinterpret_cast<const void *>((uintptr_t) (h ? h : 1));
+ }
+ 
+ static bool ggml_cuda_graph_update_required(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph) {
+diff --git a/ggml/src/ggml-cuda/sinkhorn.cu b/ggml/src/ggml-cuda/sinkhorn.cu
+index 66add8b..59725c6 100644
+--- a/ggml/src/ggml-cuda/sinkhorn.cu
++++ b/ggml/src/ggml-cuda/sinkhorn.cu
+@@ -5,7 +5,44 @@
+ // The matrices are tiny (hyper-connection stream mixing, ne0*ne1 <= 64), so one
+ // thread handles one matrix entirely in local memory. This replaces the
+ // ~8 ops x 2 x n_iter graph nodes the unfused form needs per matrix.
++static __device__ __forceinline__ void sinkhorn_matrix_4x4(float * __restrict__ m_io, const int n_iter, const float eps) {
++    float a00 = m_io[0],  a01 = m_io[1],  a02 = m_io[2],  a03 = m_io[3];
++    float a10 = m_io[4],  a11 = m_io[5],  a12 = m_io[6],  a13 = m_io[7];
++    float a20 = m_io[8],  a21 = m_io[9],  a22 = m_io[10], a23 = m_io[11];
++    float a30 = m_io[12], a31 = m_io[13], a32 = m_io[14], a33 = m_io[15];
++
++    // softmax along dim0 (each row of 4)
++    { float vm = fmaxf(fmaxf(a00, a01), fmaxf(a02, a03)); a00 = __expf(a00-vm); a01 = __expf(a01-vm); a02 = __expf(a02-vm); a03 = __expf(a03-vm); float inv = 1.0f/(a00+a01+a02+a03); a00 = a00*inv + eps; a01 = a01*inv + eps; a02 = a02*inv + eps; a03 = a03*inv + eps; }
++    { float vm = fmaxf(fmaxf(a10, a11), fmaxf(a12, a13)); a10 = __expf(a10-vm); a11 = __expf(a11-vm); a12 = __expf(a12-vm); a13 = __expf(a13-vm); float inv = 1.0f/(a10+a11+a12+a13); a10 = a10*inv + eps; a11 = a11*inv + eps; a12 = a12*inv + eps; a13 = a13*inv + eps; }
++    { float vm = fmaxf(fmaxf(a20, a21), fmaxf(a22, a23)); a20 = __expf(a20-vm); a21 = __expf(a21-vm); a22 = __expf(a22-vm); a23 = __expf(a23-vm); float inv = 1.0f/(a20+a21+a22+a23); a20 = a20*inv + eps; a21 = a21*inv + eps; a22 = a22*inv + eps; a23 = a23*inv + eps; }
++    { float vm = fmaxf(fmaxf(a30, a31), fmaxf(a32, a33)); a30 = __expf(a30-vm); a31 = __expf(a31-vm); a32 = __expf(a32-vm); a33 = __expf(a33-vm); float inv = 1.0f/(a30+a31+a32+a33); a30 = a30*inv + eps; a31 = a31*inv + eps; a32 = a32*inv + eps; a33 = a33*inv + eps; }
++
++    #pragma unroll
++    for (int it = 0; it < 20; ++it) {
++        if (it >= n_iter) break;
++        if (it > 0) {
++            float r0 = 1.0f / (eps + a00 + a01 + a02 + a03); a00 *= r0; a01 *= r0; a02 *= r0; a03 *= r0;
++            float r1 = 1.0f / (eps + a10 + a11 + a12 + a13); a10 *= r1; a11 *= r1; a12 *= r1; a13 *= r1;
++            float r2 = 1.0f / (eps + a20 + a21 + a22 + a23); a20 *= r2; a21 *= r2; a22 *= r2; a23 *= r2;
++            float r3 = 1.0f / (eps + a30 + a31 + a32 + a33); a30 *= r3; a31 *= r3; a32 *= r3; a33 *= r3;
++        }
++        float c0 = 1.0f / (eps + a00 + a10 + a20 + a30); a00 *= c0; a10 *= c0; a20 *= c0; a30 *= c0;
++        float c1 = 1.0f / (eps + a01 + a11 + a21 + a31); a01 *= c1; a11 *= c1; a21 *= c1; a31 *= c1;
++        float c2 = 1.0f / (eps + a02 + a12 + a22 + a32); a02 *= c2; a12 *= c2; a22 *= c2; a32 *= c2;
++        float c3 = 1.0f / (eps + a03 + a13 + a23 + a33); a03 *= c3; a13 *= c3; a23 *= c3; a33 *= c3;
++    }
++
++    m_io[0] = a00;  m_io[1] = a01;  m_io[2] = a02;  m_io[3] = a03;
++    m_io[4] = a10;  m_io[5] = a11;  m_io[6] = a12;  m_io[7] = a13;
++    m_io[8] = a20;  m_io[9] = a21;  m_io[10] = a22; m_io[11] = a23;
++    m_io[12] = a30; m_io[13] = a31; m_io[14] = a32; m_io[15] = a33;
++}
++
+ static __device__ void sinkhorn_matrix(float * m, const int ne0, const int ne1, const int n_iter, const float eps) {
++    if (ne0 == 4 && ne1 == 4 && n_iter <= 20) {
++        sinkhorn_matrix_4x4(m, n_iter, eps);
++        return;
++    }
+     const int nm = ne0*ne1;
+ 
+     // softmax along dim0, per i1
+@@ -134,7 +171,92 @@ void ggml_cuda_op_sinkhorn(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+             (int) src0->ne[0], (int) src0->ne[1], nb, n_iter, eps);
+ }
+ 
++// Fused mHC pre-merge (mode=1): out[e, t] = sum_{s=0..3} residual[e, s, t] * mixed[s, t]
++static __global__ void hc_pre_4_f32(const float * __restrict__ res, const float * __restrict__ mixed,
++        float * __restrict__ dst, const int n_embd4, const int64_t nt) {
++    const int64_t idx = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
++    const int64_t total = (int64_t) n_embd4 * nt;
++    if (idx >= total) return;
++    const int64_t t = idx / n_embd4;
++    const int e4 = (int)(idx - t * n_embd4);
++    const float * m = mixed + t * 24;
++    const float p0 = m[0], p1 = m[1], p2 = m[2], p3 = m[3];
++    const float4 * r4 = reinterpret_cast<const float4 *>(res) + t * (4 * n_embd4) + e4;
++    const float4 v0 = r4[0 * n_embd4];
++    const float4 v1 = r4[1 * n_embd4];
++    const float4 v2 = r4[2 * n_embd4];
++    const float4 v3 = r4[3 * n_embd4];
++    float4 o;
++    o.x = v0.x*p0 + v1.x*p1 + v2.x*p2 + v3.x*p3;
++    o.y = v0.y*p0 + v1.y*p1 + v2.y*p2 + v3.y*p3;
++    o.z = v0.z*p0 + v1.z*p1 + v2.z*p2 + v3.z*p3;
++    o.w = v0.w*p0 + v1.w*p1 + v2.w*p2 + v3.w*p3;
++    reinterpret_cast<float4 *>(dst)[t * n_embd4 + e4] = o;
++}
++
++// Fused mHC post-merge (mode=2): out[e, d, t] = x[e, t]*post[d, t] + sum_{s=0..3} res[e, s, t]*comb[d + s*4, t]
++static __global__ void hc_post_4_f32(const float * __restrict__ res, const float * __restrict__ x,
++        const float * __restrict__ mixed, float * __restrict__ dst, const int n_embd4, const int64_t nt) {
++    const int64_t idx = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
++    const int64_t total = (int64_t) n_embd4 * nt;
++    if (idx >= total) return;
++    const int64_t t = idx / n_embd4;
++    const int e4 = (int)(idx - t * n_embd4);
++    const float * m = mixed + t * 24;
++    const float * post = m + 4;
++    const float * comb = m + 8; // comb[dst + src*4]
++    const float4 * r4 = reinterpret_cast<const float4 *>(res) + t * (4 * n_embd4) + e4;
++    const float4 v0 = r4[0 * n_embd4];
++    const float4 v1 = r4[1 * n_embd4];
++    const float4 v2 = r4[2 * n_embd4];
++    const float4 v3 = r4[3 * n_embd4];
++    const float4 xv = reinterpret_cast<const float4 *>(x)[t * n_embd4 + e4];
++    float4 * d4 = reinterpret_cast<float4 *>(dst) + t * (4 * n_embd4) + e4;
++    #pragma unroll
++    for (int d = 0; d < 4; ++d) {
++        const float pd = post[d];
++        const float c0 = comb[d + 0];
++        const float c1 = comb[d + 4];
++        const float c2 = comb[d + 8];
++        const float c3 = comb[d + 12];
++        float4 o;
++        o.x = xv.x*pd + v0.x*c0 + v1.x*c1 + v2.x*c2 + v3.x*c3;
++        o.y = xv.y*pd + v0.y*c0 + v1.y*c1 + v2.y*c2 + v3.y*c3;
++        o.z = xv.z*pd + v0.z*c0 + v1.z*c1 + v2.z*c2 + v3.z*c3;
++        o.w = xv.w*pd + v0.w*c0 + v1.w*c1 + v2.w*c2 + v3.w*c3;
++        d4[d * n_embd4] = o;
++    }
++}
++
+ void ggml_cuda_op_hc_mix(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
++    const int mode = ggml_get_op_params_i32(dst, 3);
++    if (mode == 1) {
++        const ggml_tensor * res   = dst->src[0];
++        const ggml_tensor * mixed = dst->src[1];
++        GGML_ASSERT(res->type == GGML_TYPE_F32 && mixed->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32);
++        GGML_ASSERT(res->ne[1] == 4 && (res->ne[0] % 4) == 0);
++        const int n_embd4 = (int)(res->ne[0] / 4);
++        const int64_t nt  = res->ne[2] * res->ne[3];
++        const int64_t total = (int64_t) n_embd4 * nt;
++        const int64_t blocks = (total + 255) / 256;
++        hc_pre_4_f32<<<blocks, 256, 0, ctx.stream()>>>(
++                (const float *) res->data, (const float *) mixed->data, (float *) dst->data, n_embd4, nt);
++        return;
++    }
++    if (mode == 2) {
++        const ggml_tensor * res   = dst->src[0];
++        const ggml_tensor * x     = dst->src[1];
++        const ggml_tensor * mixed = dst->src[2];
++        GGML_ASSERT(res->type == GGML_TYPE_F32 && x->type == GGML_TYPE_F32 && mixed->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32);
++        GGML_ASSERT(res->ne[1] == 4 && (res->ne[0] % 4) == 0);
++        const int n_embd4 = (int)(res->ne[0] / 4);
++        const int64_t nt  = res->ne[2] * res->ne[3];
++        const int64_t total = (int64_t) n_embd4 * nt;
++        const int64_t blocks = (total + 255) / 256;
++        hc_post_4_f32<<<blocks, 256, 0, ctx.stream()>>>(
++                (const float *) res->data, (const float *) x->data, (const float *) mixed->data, (float *) dst->data, n_embd4, nt);
++        return;
++    }
+     const ggml_tensor * src0  = dst->src[0];
+     const ggml_tensor * scale = dst->src[1];
+     const ggml_tensor * base  = dst->src[2];
+diff --git a/src/models/openpangu-v2.cpp b/src/models/openpangu-v2.cpp
+index 5ce86a9..fc3915c 100644
+--- a/src/models/openpangu-v2.cpp
++++ b/src/models/openpangu-v2.cpp
+@@ -384,6 +384,18 @@ ggml_tensor * llama_model_openpangu_v2::graph_base::build_hc_pre(ggml_tensor * x
+         ggml_tensor * mixed = ggml_hc_mix(ctx0, mixes, hc_scale, hc_base,
+                 (int) hc, (int) hparams.dsv4_hc_sinkhorn_iters, hparams.dsv4_hc_eps);
+ 
++        if (hc == 4 && (n_embd % 4) == 0 && ggml_is_contiguous(x)) {
++            *post = mixed;
++            *comb = nullptr;
++            ggml_tensor * out = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_embd, nt);
++            out->op     = GGML_OP_HC_MIX;
++            out->src[0] = x;
++            out->src[1] = mixed;
++            out->op_params[0] = (int32_t) hc;
++            out->op_params[3] = 1;
++            return out;
++        }
++
+         const size_t es = ggml_element_size(mixed);
+         ggml_tensor * pre = ggml_view_2d(ctx0, mixed, hc, nt, mixed->nb[1], 0);
+         *post = ggml_view_2d(ctx0, mixed, hc, nt, mixed->nb[1], hc*es);
+@@ -424,6 +436,17 @@ ggml_tensor * llama_model_openpangu_v2::graph_base::build_hc_post(ggml_tensor *
+     const int64_t hc = hparams.dsv4_hc_mult;
+     const int64_t nt = x->ne[1];
+ 
++    if (use_fused_sinkhorn && comb == nullptr && hc == 4 && (n_embd % 4) == 0 && ggml_is_contiguous(residual) && ggml_is_contiguous(x)) {
++        ggml_tensor * out = ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, n_embd, hc, nt);
++        out->op     = GGML_OP_HC_MIX;
++        out->src[0] = residual;
++        out->src[1] = x;
++        out->src[2] = post; // holds full 'mixed' [24, nt]
++        out->op_params[0] = (int32_t) hc;
++        out->op_params[3] = 2;
++        return out;
++    }
++
+     if (residual_t) {
+         // merged[e,dst,t] = sum_src residual_t[src,e,t] * comb[dst,src,t]: batched matmul.
+         // comb is laid out [dst, src, t]; mul_mat contracts dim0, so transpose the
+@@ -899,6 +922,9 @@ llama_model_openpangu_v2::graph::graph(const llama_model & model, const llm_grap
+     // transposed stream state [hc, n_embd, nt] for the batched-matmul mHC form,
+     // shared by the pre- and post-merge of a block; null selects the loop form
+     auto make_xt = [&](ggml_tensor * s) -> ggml_tensor * {
++        if (use_fused_sinkhorn && hc == 4 && (n_embd % 4) == 0 && ggml_is_contiguous(s)) {
++            return nullptr;
++        }
+         return s->ne[2] <= OPV2_HC_BATCHED_NT_MAX
+             ? ggml_cont(ctx0, ggml_permute(ctx0, s, 1, 0, 2, 3))
+             : nullptr;
